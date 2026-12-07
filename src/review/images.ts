@@ -1,7 +1,7 @@
 /** Conservative image review adapted from Noosphere's image_filter workflow. */
-import { NetworkDisconnectedError, ProxyTimeoutError, proxyRequest, requestWithTimeout, throwIfCancelled } from "../siyuan/api";
+import { NetworkDisconnectedError, ProxyTimeoutError, requestWithTimeout, throwIfCancelled } from "../siyuan/api";
 import type { Article, Settings } from "../types";
-import { modelEndpoint } from "./endpoint";
+import { isLinkedModel, requestEndpoint, requestModel, resolveLinkedModel, type RuntimeModel } from "./siyuan-models";
 import { imageIdentity, isArticleImagePlaceholder, localAssetPath, resolveImageReference } from "../images/reference";
 import { conciseRequestError, ServiceResponseError, throwIfServiceError, UpstreamHttpError } from "../siyuan/errors";
 import { chatResponseContent, reasoningRequestOptions } from "./reasoning";
@@ -106,9 +106,16 @@ export function localizeImagePreviews(decisions: ImageDecision[], assets: Record
 }
 
 /** 完整审阅流程使用单独配置的图片模型。 */
-export function imageReviewSettings(settings: Settings): Settings {
-  const profile = settings.imageProvider ? settings.modelProfiles[settings.imageProvider] : undefined;
-  const result = profile ? { ...settings, ...profile, activeProvider: settings.imageProvider as Settings["activeProvider"] } : settings;
+export function imageReviewSettings(settings: Settings): RuntimeModel {
+  const id = settings.imageProvider;
+  if (id && isLinkedModel(id)) {
+    const ref = settings.linkedModels.find(item => item.id === id);
+    if (!ref) throw new Error("思源图片模型关联已失效，请到设置重新选择");
+    if (!ref.modelVisionCapable) throw new Error("请在设置中勾选该思源模型支持识图");
+    return resolveLinkedModel(settings, ref);
+  }
+  const profile = id ? settings.modelProfiles[id] : undefined;
+  const result = profile && id ? { ...settings, ...profile, activeProvider: id } : settings;
   if (!result.modelVisionCapable || !result.modelKey.trim() || !result.modelName.trim() || !result.modelBaseUrl.trim()) throw new Error("图片审阅模型尚未配置完成，请选择已标记支持识图的供应商");
   return result;
 }
@@ -177,29 +184,12 @@ async function classify(ref: ImageRef, article: Article, summary: string, settin
   if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(mime)) throw new ImageUnavailableError(`模型暂不支持 ${mime || "未知"} 图片格式`);
   const context = `文章标题：${article.title}\n审阅后摘要：${summary}\n图片说明：${ref.alt || "无"}\n请结合审阅后的文章判断图片是否相关。`;
   const base64 = downloaded.body;
-  let endpoint: string;
-  let payload: object;
-  if (settings.modelFormat === "anthropic") {
-    endpoint = modelEndpoint(settings.modelBaseUrl, "/messages", settings.modelFormat);
-    payload = { model: settings.modelName.trim(), max_tokens: 1024, system: PROMPT, messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: mime, data: base64 } }, { type: "text", text: context }] }] };
-  } else if (settings.modelFormat === "openai_responses") {
-    endpoint = modelEndpoint(settings.modelBaseUrl, "/responses", settings.modelFormat);
-    payload = { model: settings.modelName.trim(), instructions: PROMPT, input: [{ role: "user", content: [{ type: "input_text", text: context }, { type: "input_image", image_url: `data:${mime};base64,${base64}`, detail: "low" }] }] };
-  } else if (settings.modelFormat === "google") {
-    endpoint = modelEndpoint(settings.modelBaseUrl, `/models/${encodeURIComponent(settings.modelName.trim())}:generateContent`, settings.modelFormat);
-    payload = { systemInstruction: { parts: [{ text: PROMPT }] }, contents: [{ role: "user", parts: [{ inlineData: { mimeType: mime, data: base64 } }, { text: context }] }] };
-  } else {
-    endpoint = modelEndpoint(settings.modelBaseUrl, "/chat/completions", settings.modelFormat);
-    payload = { model: settings.modelName.trim(), temperature: 0, ...reasoningRequestOptions(settings), messages: [{ role: "system", content: PROMPT }, { role: "user", content: [{ type: "text", text: context }, { type: "image_url", image_url: { url: `data:${mime};base64,${base64}`, detail: "low" } }] }] };
-  }
-  const headers: Record<string, string> = settings.modelFormat === "anthropic"
-    ? { "x-api-key": settings.modelKey.trim(), "anthropic-version": "2023-06-01" }
-    : settings.modelFormat === "google" ? { "x-goog-api-key": settings.modelKey.trim() } : { Authorization: `Bearer ${settings.modelKey.trim()}` };
+  const { endpoint, payload } = imageRequestShape(settings, mime, base64, PROMPT, context);
   // 下载只执行一次；模型的空白、截断或非 JSON 回答最多重试一次，取消立即生效。
   for (let attempt = 0; attempt < 2; attempt++) {
     throwIfCancelled(signal);
-    let response: Awaited<ReturnType<typeof proxyRequest>>;
-    try { response = await proxyRequest(endpoint, "POST", headers, payload, "text", IMAGE_REVIEW_TIMEOUT_MS, signal); }
+    let response: Awaited<ReturnType<typeof requestModel>>;
+    try { response = await requestModel(settings, endpoint, payload, IMAGE_REVIEW_TIMEOUT_MS, signal); }
     catch (error) { throwIfCancelled(signal); if (error instanceof ServiceResponseError) throw new ServiceResponseError(error.code, `图片模型请求失败：${conciseRequestError(error.message)}`); throw new ImageModelUnavailableError(error); }
     throwIfCancelled(signal);
     try {
@@ -214,6 +204,29 @@ async function classify(ref: ImageRef, article: Article, summary: string, settin
     }
   }
   throw new Error("图片识别未完成");
+}
+
+/** 按供应商协议构造图片审阅请求。 */
+function imageRequestShape(settings: RuntimeModel, mime: string, base64: string, prompt: string, context: string): { endpoint: string; payload: object } {
+  let endpoint: string;
+  let payload: object;
+  if (settings.modelFormat === "anthropic") {
+    endpoint = requestEndpoint(settings, "/messages");
+    payload = { model: settings.modelName.trim(), max_tokens: 1024, system: prompt, messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: mime, data: base64 } }, { type: "text", text: context }] }] };
+  } else if (settings.modelFormat === "openai_responses") {
+    endpoint = requestEndpoint(settings, "/responses");
+    payload = { model: settings.modelName.trim(), instructions: prompt, input: [{ role: "user", content: [{ type: "input_text", text: context }, { type: "input_image", image_url: `data:${mime};base64,${base64}`, detail: "low" }] }] };
+  } else if (settings.modelFormat === "google") {
+    endpoint = requestEndpoint(settings, `/models/${encodeURIComponent(settings.modelName.trim())}:generateContent`);
+    payload = { systemInstruction: { parts: [{ text: prompt }] }, contents: [{ role: "user", parts: [{ inlineData: { mimeType: mime, data: base64 } }, { text: context }] }] };
+  } else {
+    endpoint = requestEndpoint(settings, "/chat/completions");
+    const reasoning = reasoningRequestOptions(settings);
+    // MiniMax 的 M4 / M3.1 Flash 不能关闭思考，默认 max；单图识别用官方支持的 low 档位。
+    const sampling = reasoning.reasoning_split && /^(?:MiniMax-M4|MiniMax-M3\.1-Flash)$/i.test(settings.modelName.trim()) ? { reasoning_effort: "low" } : { temperature: 0 };
+    payload = { model: settings.modelName.trim(), ...reasoning, ...sampling, messages: [{ role: "system", content: prompt }, { role: "user", content: [{ type: "text", text: context }, { type: "image_url", image_url: { url: `data:${mime};base64,${base64}`, detail: "low" } }] }] };
+  }
+  return { endpoint, payload };
 }
 
 /** Suggest removals after text review; keep full Markdown until the user decides. */

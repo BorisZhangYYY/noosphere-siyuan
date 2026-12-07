@@ -34,6 +34,7 @@ vi.mock("siyuan", () => ({
   openTab: vi.fn(), showMessage: fixtures.messages, confirm: fixtures.confirm,
 }));
 vi.mock("../src/review/provider", () => ({ listAvailableModels: vi.fn(), reviewArticleDetailed: vi.fn() }));
+
 vi.mock("../src/images/localize", async importOriginal => ({ ...await importOriginal<typeof import("../src/images/localize")>(), localizeMarkdownImages: vi.fn() }));
 vi.mock("../src/siyuan/writer", () => ({ validateTargetDocument: vi.fn(), appendArticle: vi.fn() }));
 vi.mock("../src/siyuan/tree", () => ({ discoverCategories: vi.fn(), refreshCategoryIndex: vi.fn() }));
@@ -93,7 +94,8 @@ import { articleIdentity, ensureArticleDocument, findArticleDocument } from "../
 import { classificationRootDocumentId, locateDocument } from "../src/siyuan/location";
 import { classifyArticle } from "../src/review/classify";
 import { DEFAULT_SETTINGS } from "../src/types";
-import { reviewArticleDetailed } from "../src/review/provider";
+import { listAvailableModels, reviewArticleDetailed } from "../src/review/provider";
+
 import { REVIEW_PERSPECTIVES } from "../src/review/perspectives";
 import { imageInventory } from "../src/review/images";
 import { ImageLocalizationError, localizeMarkdownImages } from "../src/images/localize";
@@ -394,6 +396,114 @@ describe("workbench regression", () => {
     expect(document.querySelector<HTMLElement>('[data-view="setup"]')!.hidden).toBe(true);
   });
 
+  it("lets users enable an imported image model by checkbox without a test call", async () => {
+    await launch();
+    const kernelFetch = vi.mocked(fetch);
+    kernelFetch.mockClear();
+    const workbench = fixtures.dialogs.at(-1)!;
+    const previous = Object.getOwnPropertyDescriptor(window, "siyuan");
+    Object.defineProperty(window, "siyuan", { configurable: true, value: { config: { ai: { providers: [{
+      enabled: true, id: "provider-fixture", displayName: "思源示例", baseURL: "https://provider.test/v1", apiKey: "host-only-fixture",
+      models: [{ enabled: true, id: "model-fixture", name: "vision", displayName: "导入示例" }],
+    }] } } } });
+    try {
+      click("toggleSettings");
+      const original = document.querySelector<HTMLInputElement>('[data-field="modelProvider"]')!.value;
+      expect(document.querySelector('[data-action="testVision"]')).toBeNull();
+      click("importSiyuanModels");
+      const checkbox = document.querySelector<HTMLInputElement>(".noosphere-model-import__list input")!;
+      expect(checkbox.checked).toBe(false); checkbox.click();
+      document.querySelector<HTMLButtonElement>("[data-import-confirm]")!.click();
+      const id = "siyuan_provider-fixture_model-fixture";
+      expect(document.querySelector('[data-role="providerList"]')!.textContent).toContain("来自思源");
+      expect(document.querySelector<HTMLElement>('[data-role="manualModelDetail"]')!.hidden).toBe(true);
+      expect(document.querySelector<HTMLInputElement>('[data-field="modelProvider"]')!.value).toBe(original);
+      expect(document.querySelector<HTMLInputElement>('[data-field="textModel"]')!.value).toBe("");
+      expect(document.querySelector(`[data-select-option="imageProvider"][data-value="${id}"]`)).toBeNull();
+      const vision = document.querySelector<HTMLInputElement>('[data-field="linkedModelVisionCapable"]')!;
+      expect(vision.checked).toBe(false);
+      vision.click();
+      expect(document.querySelector(`[data-select-option="imageProvider"][data-value="${id}"]`)).not.toBeNull();
+      vision.click();
+      expect(document.querySelector(`[data-select-option="imageProvider"][data-value="${id}"]`)).toBeNull();
+      expect(document.querySelector<HTMLInputElement>('[data-field="imageProvider"]')!.value).toBe("");
+      vision.click();
+      for (const name of ["textModel", "imageProvider"]) document.querySelector<HTMLButtonElement>(`[data-select-option="${name}"][data-value="${id}"]`)!.click();
+      click("unlinkSiyuanModel");
+      expect(document.querySelector('[data-role="linkedModelNotice"]')!.textContent).toContain("正在使用");
+      click("settings"); await ready();
+      const settings = fixtures.files.get("settings.json") as typeof DEFAULT_SETTINGS;
+      expect(settings).toMatchObject({ textModel: id, imageProvider: id, activeProvider: original, linkedModels: [{ id, modelVisionCapable: true }] });
+      expect(settings).not.toHaveProperty("manualVision");
+      expect(settings.linkedModels[0]).not.toHaveProperty("vision");
+      expect(settings.customProviders.some(item => String(item.id) === id)).toBe(false);
+      expect(JSON.stringify(settings)).not.toContain("host-only-fixture");
+      expect(kernelFetch.mock.calls.some(([path]) => String(path).includes("/api/network/forwardProxy"))).toBe(false);
+    } finally {
+      workbench.destroy();
+      if (previous) Object.defineProperty(window, "siyuan", previous); else Reflect.deleteProperty(window, "siyuan");
+    }
+  });
+
+  it("removes a built-in template from the list after save and restores it without credentials", async () => {
+    await launch(); click("toggleSettings");
+    document.querySelector<HTMLButtonElement>('[data-provider-id="openai"]')!.click();
+    input("modelKey", "template-only-fixture"); input("modelName", "gpt-fixture");
+    click("deleteProvider"); click("deleteProvider");
+    expect(document.querySelector('[data-provider-id="openai"]')).toBeNull();
+    click("settings"); await ready();
+    const saved = fixtures.files.get("settings.json") as typeof DEFAULT_SETTINGS;
+    expect(JSON.stringify(saved)).not.toContain("template-only-fixture");
+    fixtures.dialogs.at(-1)!.destroy(); await launch(); click("toggleSettings");
+    expect(document.querySelector('[data-provider-id="openai"]')).toBeNull();
+    click("addProvider");
+    document.querySelector<HTMLButtonElement>('[data-select-trigger="restoreProvider"]')!.click();
+    document.querySelector<HTMLButtonElement>('[data-select-option="restoreProvider"][data-value="openai"]')!.click();
+    expect(document.querySelector('[data-provider-id="openai"]')).not.toBeNull();
+    expect(document.querySelector<HTMLInputElement>('[data-field="modelKey"]')!.value).toBe("");
+  });
+
+  it("keeps an empty provider list empty after reopening and makes no implicit text selection", async () => {
+    fixtures.files.set("settings.json", { ...DEFAULT_SETTINGS, activeProvider: "openai", removedBuiltins: ["kimi_api", "kimi_code", "deepseek", "volcengine", "minimax", "zhipu", "anthropic", "google"] });
+    await launch(); click("toggleSettings");
+    click("deleteProvider"); click("deleteProvider");
+    expect(document.querySelectorAll("[data-provider-id]")).toHaveLength(0);
+    click("settings"); await ready();
+    fixtures.dialogs.at(-1)!.destroy(); await launch(); click("toggleSettings");
+    expect(document.querySelectorAll("[data-provider-id]")).toHaveLength(0);
+    expect(document.querySelector<HTMLInputElement>('[data-field="textModel"]')!.value).toBe("none");
+    expect(document.querySelector<HTMLElement>('[data-role="emptyModelDetail"]')!.hidden).toBe(false);
+  });
+
+  it("only allows focus and selection of a model key after it is revealed", async () => {
+    await launch(); click("toggleSettings");
+    const key = document.querySelector<HTMLInputElement>('[data-field="modelKey"]')!;
+    expect(key.hasAttribute("inert")).toBe(true);
+    expect(key.tabIndex).toBe(-1);
+    document.querySelector<HTMLButtonElement>('[data-reveal="modelKey"]')!.click();
+    expect(key.hasAttribute("inert")).toBe(false);
+    expect(key.tabIndex).toBe(0);
+    key.focus(); key.select();
+    expect(key.selectionEnd).toBe(key.value.length);
+    document.querySelector<HTMLButtonElement>('[data-reveal="modelKey"]')!.click();
+    expect(key.selectionStart).toBe(key.selectionEnd);
+  });
+
+  it("opens fetched models beside the model input and collapses after selecting one", async () => {
+    await launch(); click("toggleSettings");
+    vi.mocked(listAvailableModels).mockResolvedValueOnce(["example-a", "example-b"]);
+    click("listModels");
+    const dropdown = document.querySelector<HTMLElement>('[data-dropdown="availableModel"]');
+    expect(dropdown).not.toBeNull();
+    const menu = dropdown!.querySelector<HTMLElement>('[data-role="modelResults"]')!;
+    await vi.waitFor(() => expect(menu.hidden).toBe(false));
+    menu.querySelector<HTMLButtonElement>('[data-value="example-b"]')!.click();
+    expect(document.querySelector<HTMLInputElement>('[data-field="modelName"]')!.value).toBe("example-b");
+    expect(menu.hidden).toBe(true);
+    dropdown!.querySelector<HTMLButtonElement>("[data-select-trigger]")!.click();
+    expect(menu.hidden).toBe(false);
+  });
+
   it("keeps new keys visible while typing and remembers each supplier's eye toggle", async () => {
     await launch(); click("toggleSettings");
     const key = document.querySelector<HTMLInputElement>('[data-field="modelKey"]')!;
@@ -442,9 +552,6 @@ describe("workbench regression", () => {
     const selectProvider = (id: string): void => document.querySelector<HTMLButtonElement>(`[data-provider-id="${id}"]`)!.click();
     expect(document.querySelector('[data-role="providerList"]')!.textContent).toContain("Kimi Code");
     selectProvider("kimi_api");
-    expect(document.querySelector<HTMLElement>('[data-action="deleteProvider"]')!.hidden).toBe(true);
-    click("deleteProvider");
-    expect(document.querySelector<HTMLInputElement>('[data-field="modelProvider"]')!.value).toBe("kimi_api");
     input("modelKey", "builtin-secret");
     click("addProvider"); input("newProviderName", "alpha gateway"); click("createProvider");
     const first = document.querySelector<HTMLInputElement>('[data-field="modelProvider"]')!.value;

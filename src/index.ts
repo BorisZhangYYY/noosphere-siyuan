@@ -6,7 +6,9 @@ import { applyImageDecisions, imageDecisionStatus, imageDisplayStatus, imageNeed
 import { ImageLocalizationError, localizeMarkdownImages, replaceImageAssetRefs, type LocalizationResult } from "./images/localize";
 import { MaterialAssetPins } from "./images/material-pins";
 import { migratePerspective, OUTLINE_FORMAT, REVIEW_PERSPECTIVES, validatePerspective } from "./review/perspectives";
-import { configuredProfiles, isCustomProvider, moveProvider, orderedProviderIds, presetProfile, providerInfo, providerMark, restoreProviders, validateProviderName, type ModelProfile, type ProviderId } from "./review/providers";
+import { configuredProfiles, isCustomProvider, moveProvider, orderedProviderIds, presetProfile, providerInfo, providerMark, restoreProviders, validateProviderName, type BuiltinProviderId, type ModelProfile, type ProviderId, type StoredProviderSettings } from "./review/providers";
+import { assertModelConfigured, resolveTextModel, siyuanModelCandidates, type LinkedModelId, type ModelChoice } from "./review/siyuan-models";
+import { openSiyuanModelImport } from "./siyuan-model-import";
 import { appendArticle, validateTargetDocument } from "./siyuan/writer";
 import { checkSavedDocuments } from "./siyuan/saved";
 import { articleIdentity, ensureArticleDocument, findArticleDocument } from "./siyuan/destination";
@@ -93,11 +95,12 @@ export default class NoospherePlugin extends Plugin {
       hotkey: "⌥⇧⌘N",
       callback: () => this.launchCapture(),
     });
-    const saved = await this.loadData(STORAGE_NAME) as Partial<Settings> | null;
+    const stored = await this.loadData(STORAGE_NAME) as StoredProviderSettings | null;
+    const { manualVision: _obsoleteVision, ...saved } = stored || {};
     const customPerspectives = Array.isArray(saved?.customPerspectives)
       ? saved.customPerspectives.filter(item => item && item.id !== "legacy_guidance" && /^[a-z0-9_-]+$/.test(item.id)).map(migratePerspective)
       : [];
-    this.settings = { ...DEFAULT_SETTINGS, ...(saved || {}), ...restoreProviders(saved), outputLanguage: "follow_ui", reviewPerspective: saved?.reviewPerspective && saved.reviewPerspective !== "raw" && saved.reviewPerspective !== "legacy_guidance" ? saved.reviewPerspective : "original", customPerspectives };
+    this.settings = { ...DEFAULT_SETTINGS, ...saved, ...restoreProviders(stored), outputLanguage: "follow_ui", reviewPerspective: saved?.reviewPerspective && saved.reviewPerspective !== "raw" && saved.reviewPerspective !== "legacy_guidance" ? saved.reviewPerspective : "original", customPerspectives };
     this.indexMaintenance.schedule();
     let recovery: Storage | undefined;
     try { recovery = window.localStorage; } catch { /* 浏览器不允许本地缓存时仍保存到思源。 */ }
@@ -281,6 +284,7 @@ export default class NoospherePlugin extends Plugin {
     let streamFollower: StreamFollowScroll | undefined;
     let streamPreviewTimer: ReturnType<typeof setTimeout> | undefined;
     let dialogClosed = false;
+    let importDialog: Dialog | undefined;
     let openingClassificationRoot = false;
     let streamTitle = article?.title || "";
     let imageStage = "";
@@ -298,6 +302,7 @@ export default class NoospherePlugin extends Plugin {
       width: `${Math.min(1360, window.innerWidth - 32)}px`,
       content: captureContent(),
       destroyCallback: () => {
+        importDialog?.destroy();
         savedStatusRevision++;
         detachSavedDocumentEvents();
         categoryManager?.dispose(); categoryManager = undefined;
@@ -382,8 +387,10 @@ export default class NoospherePlugin extends Plugin {
     const workOutputLanguage = field<HTMLInputElement>("workOutputLanguage");
     const modelProvider = field<HTMLInputElement>("modelProvider");
     const imageProvider = field<HTMLInputElement>("imageProvider");
+    const textModel = field<HTMLInputElement>("textModel");
     const modelFormat = field<HTMLInputElement>("modelFormat");
     const modelVisionCapable = field<HTMLInputElement>("modelVisionCapable");
+    const linkedModelVisionCapable = field<HTMLInputElement>("linkedModelVisionCapable");
 
     // 已保存的密钥使用固定圆点；空白输入默认明文，输入时不改变显隐模式。
     const secretVisibility = new Map<ProviderId, boolean>();
@@ -393,6 +400,13 @@ export default class NoospherePlugin extends Plugin {
     };
     const setSecretVisibility = (input: HTMLInputElement, visible: boolean): void => {
       input.type = visible ? "text" : "password";
+      if (!visible) {
+        input.setSelectionRange(0, 0);
+        if (document.activeElement === input) input.blur();
+      }
+      input.toggleAttribute("inert", !visible);
+      input.readOnly = !visible;
+      input.tabIndex = visible ? 0 : -1;
       input.closest(".noosphere__secret")!.classList.toggle("is-revealed", visible);
       const button = root.querySelector<HTMLButtonElement>(`[data-reveal="${input.dataset.field}"]`)!;
       const label = `${visible ? "隐藏" : "显示"}密钥`;
@@ -429,8 +443,12 @@ export default class NoospherePlugin extends Plugin {
       });
     });
     imageProvider.value = this.settings.imageProvider;
+    textModel.value = this.settings.textModel;
     workOutputLanguage.value = normalizeOutputLanguage(draft?.outputLanguage);
     let customProviders = this.settings.customProviders.map(item => ({ ...item }));
+    let removedBuiltins = [...this.settings.removedBuiltins];
+    let linkedModels = this.settings.linkedModels.map(item => ({ ...item }));
+    let viewingLinked: LinkedModelId | undefined;
     let providerOrder = [...this.settings.providerOrder];
     let customPerspectives: ReviewPerspective[] = this.settings.customPerspectives.map(item => ({ ...item }));
     /** 旧版“原文”和已删除视角回退到 AI 视角，正文及人工修改保持原样。 */
@@ -1069,7 +1087,7 @@ export default class NoospherePlugin extends Plugin {
     const readSettings = (): Settings => {
       const profile = currentProfile();
       const activeProvider = modelProvider.value as ProviderId;
-      modelProfiles[activeProvider] = profile;
+      if (providerIds().includes(activeProvider)) modelProfiles[activeProvider] = profile;
       return {
         topBarPosition: this.settings.topBarPosition,
         reviewPerspective: workPerspective.value,
@@ -1078,8 +1096,11 @@ export default class NoospherePlugin extends Plugin {
         ...profile,
         activeProvider,
         customProviders: customProviders.map(item => ({ ...item })),
-        providerOrder: orderedProviderIds(customProviders, providerOrder),
+        providerOrder: providerIds(),
+        removedBuiltins: [...removedBuiltins],
         modelProfiles: configuredProfiles(modelProfiles),
+        linkedModels: linkedModels.map(item => ({ ...item })),
+        textModel: textModel.value as Settings["textModel"],
         imageProvider: imageProvider.value as Settings["imageProvider"],
         imageReview: !!imageProvider.value,
         customPerspectives: customPerspectives.map(item => ({ ...item, sections: undefined })),
@@ -1294,12 +1315,13 @@ export default class NoospherePlugin extends Plugin {
         if (changed && emitChange) control.dispatchEvent(new Event("change"));
         return;
       }
-      const option = root.querySelector<HTMLButtonElement>(`[data-select-option="${name}"][data-value="${value}"]`);
+      const options = Array.from(root.querySelectorAll<HTMLButtonElement>(`[data-select-option="${name}"]`));
+      const option = options.find(item => item.dataset.value === value);
       if (!option) return;
       const changed = control.value !== value;
       control.value = value;
       root.querySelector<HTMLElement>(`[data-select-label="${name}"]`)!.textContent = option.textContent;
-      root.querySelectorAll<HTMLButtonElement>(`[data-select-option="${name}"]`).forEach(item => item.setAttribute("aria-selected", String(item === option)));
+      options.forEach(item => item.setAttribute("aria-selected", String(item === option)));
       if (changed && emitChange) control.dispatchEvent(new Event("change"));
     };
     const closeDropdowns = (): void => {
@@ -1313,20 +1335,23 @@ export default class NoospherePlugin extends Plugin {
       closeDropdowns();
       menu.hidden = !opening;
       trigger.setAttribute("aria-expanded", String(opening));
+      if (opening && name === "availableModel") menu.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
     }));
     root.addEventListener("click", event => {
       const option = (event.target as Element).closest<HTMLButtonElement>("[data-select-option]");
-      if (option) { setDropdown(option.dataset.selectOption!, option.dataset.value!); closeDropdowns(); }
+      if (option && !option.disabled) { setDropdown(option.dataset.selectOption!, option.dataset.value!); closeDropdowns(); }
     });
     root.querySelectorAll<HTMLElement>(".noosphere__dropdown").forEach(dropdown => dropdown.addEventListener("keydown", event => {
       const keyboard = event as KeyboardEvent;
-      const options = Array.from(dropdown.querySelectorAll<HTMLButtonElement>("[data-select-option]"));
-      if (keyboard.key === "Escape") {
+      const options = Array.from(dropdown.querySelectorAll<HTMLButtonElement>("[data-select-option]")).filter(option => !option.hidden && !option.disabled);
+      const trigger = dropdown.querySelector<HTMLButtonElement>("[data-select-trigger]")!;
+      if (keyboard.key === "Escape" && trigger.getAttribute("aria-expanded") === "true") {
+        keyboard.preventDefault(); keyboard.stopPropagation();
         closeDropdowns();
-        dropdown.querySelector<HTMLButtonElement>("[data-select-trigger]")?.focus();
+        trigger.focus();
       } else if (keyboard.key === "ArrowDown" || keyboard.key === "ArrowUp") {
+        if (trigger.hidden) return;
         keyboard.preventDefault();
-        const trigger = dropdown.querySelector<HTMLButtonElement>("[data-select-trigger]")!;
         if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
         const index = options.indexOf(document.activeElement as HTMLButtonElement);
         const next = index < 0 ? (keyboard.key === "ArrowDown" ? 0 : options.length - 1) : (index + (keyboard.key === "ArrowDown" ? 1 : options.length - 1)) % options.length;
@@ -1341,6 +1366,18 @@ export default class NoospherePlugin extends Plugin {
     const modelResults = root.querySelector<HTMLElement>('[data-role="modelResults"]')!;
     const modelOptions = root.querySelector<HTMLElement>('[data-role="modelOptions"]')!;
     const modelSearch = root.querySelector<HTMLInputElement>('[data-role="modelSearch"]')!;
+    const modelPickerToggle = root.querySelector<HTMLButtonElement>('[data-select-trigger="availableModel"]')!;
+    const modelPicker = modelPickerToggle.parentElement!;
+    let modelListRevision = 0;
+    const resetModelPicker = (): void => {
+      modelListRevision++;
+      modelResults.hidden = true;
+      modelOptions.replaceChildren();
+      modelPickerToggle.hidden = true;
+      modelPickerToggle.setAttribute("aria-expanded", "false");
+      modelPicker.classList.remove("has-options");
+      field<HTMLInputElement>("availableModel").value = "";
+    };
     const renderPerspectiveOptions = (): void => {
       for (const name of ["reviewPerspective", "workPerspective"]) {
         const menu = root.querySelector<HTMLElement>(`[data-dropdown="${name}"] .noosphere__dropdown-menu`)!;
@@ -1383,7 +1420,7 @@ export default class NoospherePlugin extends Plugin {
       action("templateTab").classList.toggle("is-active", perspectiveTab === "template");
     };
     let displayedProvider: ProviderId = this.settings.activeProvider;
-    const providerIds = (): ProviderId[] => orderedProviderIds(customProviders, providerOrder);
+    const providerIds = (): ProviderId[] => orderedProviderIds(customProviders, providerOrder, removedBuiltins);
     let draggingProvider: ProviderId | null = null;
     const clearProviderDrag = (finished = true): void => {
       role("providerList").querySelectorAll<HTMLElement>("[data-provider-id]").forEach(button => {
@@ -1394,13 +1431,14 @@ export default class NoospherePlugin extends Plugin {
     /** 供应商列表只使用文本节点，用户命名不会成为 HTML。 */
     const renderProviderList = (): void => {
       const list = role("providerList");
+      const scrollTop = list.scrollTop;
       list.replaceChildren();
       for (const id of providerIds()) {
         const info = providerInfo(id, customProviders);
         const button = document.createElement("button");
         button.type = "button";
         button.dataset.providerId = id;
-        button.setAttribute("aria-pressed", String(id === displayedProvider));
+        button.setAttribute("aria-pressed", String(!viewingLinked && id === displayedProvider));
         button.draggable = true;
         button.title = `${info.label}：拖动调整顺序；Alt+↑/↓ 移动`;
         button.disabled = busy;
@@ -1416,7 +1454,13 @@ export default class NoospherePlugin extends Plugin {
         grip.setAttribute("aria-hidden", "true");
         grip.textContent = "⠿";
         button.append(mark, name, grip);
-        button.addEventListener("click", () => { if (!busy) setDropdown("modelProvider", id); });
+        button.addEventListener("click", () => {
+          if (busy) return;
+          const wasLinked = !!viewingLinked;
+          viewingLinked = undefined;
+          if (wasLinked && displayedProvider === id) renderProviderView();
+          else setDropdown("modelProvider", id);
+        });
         button.addEventListener("dragstart", event => {
           if (busy) { event.preventDefault(); return; }
           draggingProvider = id;
@@ -1460,26 +1504,76 @@ export default class NoospherePlugin extends Plugin {
         });
         list.append(button);
       }
+      if (linkedModels.length) {
+        const heading = document.createElement("div");
+        heading.className = "noosphere__provider-group"; heading.textContent = "来自思源"; list.append(heading);
+        const live = new Map(siyuanModelCandidates().map(item => [item.ref.id, item.ref]));
+        for (const ref of linkedModels) {
+          const current = live.get(ref.id) || ref;
+          const button = document.createElement("button");
+          button.type = "button"; button.dataset.linkedModel = ref.id; button.disabled = busy;
+          button.title = `${current.providerLabel} · ${current.label}`;
+          button.setAttribute("aria-pressed", String(viewingLinked === ref.id));
+          const name = document.createElement("span"); name.className = "noosphere__provider-name"; name.textContent = current.label;
+          button.append(name); list.append(button);
+          button.addEventListener("click", () => {
+            viewingLinked = ref.id; renderProviderView();
+            list.querySelector<HTMLButtonElement>(`[data-linked-model="${ref.id}"]`)?.focus();
+          });
+        }
+      }
+      list.scrollTop = scrollTop;
     };
     const renderImageProviderOptions = (): void => {
-      modelProfiles[displayedProvider] = currentProfile();
-      const menu = root.querySelector<HTMLElement>('[data-dropdown="imageProvider"] .noosphere__dropdown-menu')!;
-      menu.querySelectorAll('[data-dynamic-image="true"]').forEach(option => option.remove());
-      for (const id of providerIds()) {
-        if (!modelProfiles[id]?.modelVisionCapable) continue;
+      if (providerIds().includes(displayedProvider)) modelProfiles[displayedProvider] = currentProfile();
+      for (const name of ["textModel", "imageProvider"]) root.querySelectorAll(`[data-select-option="${name}"][data-dynamic-model]`).forEach(option => option.remove());
+      const appendOption = (name: string, id: ModelChoice, label: string, disabled = false): void => {
+        const menu = root.querySelector<HTMLElement>(`[data-dropdown="${name}"] .noosphere__dropdown-menu`)!;
         const option = document.createElement("button");
-        option.type = "button";
-        option.setAttribute("role", "option");
-        option.dataset.selectOption = "imageProvider";
-        option.dataset.value = id;
-        option.dataset.dynamicImage = "true";
-        option.textContent = providerInfo(id, customProviders).label;
-        menu.append(option);
+        option.type = "button"; option.setAttribute("role", "option");
+        option.dataset.selectOption = name; option.dataset.value = id; option.dataset.dynamicModel = "true";
+        option.textContent = label; option.disabled = disabled; menu.append(option);
+      };
+      for (const id of providerIds()) {
+        const profile = modelProfiles[id];
+        const label = providerInfo(id, customProviders).label;
+        if (profile?.modelName && profile.modelKey) appendOption("textModel", id, `${label} · ${profile.modelName}`);
+        else if (textModel.value === id) appendOption("textModel", id, `${label}（未配置）`, true);
+        if (profile?.modelVisionCapable) appendOption("imageProvider", id, label);
       }
-      if (imageProvider.value && !modelProfiles[imageProvider.value as ProviderId]?.modelVisionCapable) setDropdown("imageProvider", "");
-      else setDropdown("imageProvider", imageProvider.value);
+      const live = new Map(siyuanModelCandidates().map(item => [item.ref.id, item]));
+      for (const ref of linkedModels) {
+        const entry = live.get(ref.id);
+        const label = `${entry?.ref.label || ref.label}（思源）`;
+        const available = !!entry && !entry.reason;
+        appendOption("textModel", ref.id, available ? label : `${label} · 不可用`, !available);
+        if (ref.modelVisionCapable && (available || imageProvider.value === ref.id)) appendOption("imageProvider", ref.id, available ? label : `${label} · 不可用`, !available);
+      }
+      for (const name of ["textModel", "imageProvider"]) {
+        const control = field<HTMLInputElement>(name);
+        const hasOption = Array.from(root.querySelectorAll<HTMLElement>(`[data-select-option="${name}"]`)).some(item => item.dataset.value === control.value);
+        setDropdown(name, hasOption ? control.value : "", false);
+      }
     };
+    const linkedModelNotice = (message = ""): void => { const notice = role("linkedModelNotice"); notice.textContent = message; notice.hidden = !message; };
     const renderProviderView = (): void => {
+      linkedModelNotice();
+      resetModelPicker();
+      const linked = linkedModels.find(item => item.id === viewingLinked);
+      const empty = !linked && !providerIds().includes(displayedProvider);
+      role("manualModelDetail").hidden = !!linked || empty;
+      role("linkedModelDetail").hidden = !linked;
+      role("emptyModelDetail").hidden = !empty;
+      if (empty) { renderProviderList(); renderImageProviderOptions(); return; }
+      if (linked) {
+        const entry = siyuanModelCandidates().find(item => item.ref.id === linked.id);
+        role("linkedModelName").textContent = entry?.ref.label || linked.label;
+        role("linkedModelInfo").textContent = entry?.ref.providerLabel || linked.providerLabel;
+        linkedModelVisionCapable.checked = linked.modelVisionCapable;
+        linkedModelNotice(entry ? entry.reason : "关联的思源模型已停用或不存在。");
+        renderProviderList(); renderImageProviderOptions();
+        return;
+      }
       const id = modelProvider.value as ProviderId;
       const preset = providerInfo(id, customProviders);
       const custom = isCustomProvider(id);
@@ -1502,16 +1596,17 @@ export default class NoospherePlugin extends Plugin {
       }
       role("providerName").hidden = !custom;
       field<HTMLInputElement>("providerName").value = custom ? preset.label : "";
-      action("deleteProvider").hidden = !custom;
+      action("deleteProvider").hidden = false;
       action("deleteProvider").dataset.confirm = "";
       action("deleteProvider").textContent = "删除供应商";
-      modelResults.hidden = true;
-      modelOptions.replaceChildren();
       renderProviderList();
       renderImageProviderOptions();
     };
     /** Rebuild setup from the last saved settings without clearing the current article. */
     const restoreSetup = (saved: Settings): void => {
+      viewingLinked = undefined;
+      removedBuiltins = [...saved.removedBuiltins];
+      linkedModels = saved.linkedModels.map(item => ({ ...item }));
       customPerspectives = saved.customPerspectives.map(item => ({ ...item }));
       customProviders = saved.customProviders.map(item => ({ ...item }));
       providerOrder = [...saved.providerOrder];
@@ -1529,6 +1624,7 @@ export default class NoospherePlugin extends Plugin {
       field<HTMLInputElement>("modelName").value = saved.modelName;
       modelVisionCapable.checked = saved.modelVisionCapable;
       imageProvider.value = saved.imageProvider;
+      textModel.value = saved.textModel;
       renderPerspectiveOptions();
       setDropdown("reviewPerspective", saved.reviewPerspective, false);
       setDropdown("workPerspective", saved.reviewPerspective, false);
@@ -1543,7 +1639,8 @@ export default class NoospherePlugin extends Plugin {
       updateActions();
     };
     modelProvider.addEventListener("change", () => {
-      modelProfiles[displayedProvider] = currentProfile();
+      viewingLinked = undefined;
+      if (providerIds().includes(displayedProvider)) modelProfiles[displayedProvider] = currentProfile();
       displayedProvider = modelProvider.value as ProviderId;
       const next = modelProfiles[displayedProvider] || presetProfile(displayedProvider);
       setDropdown("modelFormat", next.modelFormat);
@@ -1557,9 +1654,48 @@ export default class NoospherePlugin extends Plugin {
     });
     action("addProvider").addEventListener("click", () => {
       role("providerCreator").hidden = false;
+      const restore = role("restoreProviderField");
+      const menu = restore.querySelector<HTMLElement>(".noosphere__dropdown-menu")!;
+      menu.querySelectorAll('[data-value]:not([data-value=""])').forEach(item => item.remove());
+      for (const id of removedBuiltins) {
+        const option = document.createElement("button");
+        option.type = "button"; option.setAttribute("role", "option");
+        option.dataset.selectOption = "restoreProvider"; option.dataset.value = id;
+        option.textContent = providerInfo(id, customProviders).label;
+        menu.append(option);
+      }
+      setDropdown("restoreProvider", "", false);
+      role("restoreProviderField").hidden = !removedBuiltins.length;
       role("providerError").hidden = true;
       field<HTMLInputElement>("newProviderName").value = "";
       field<HTMLInputElement>("newProviderName").focus();
+    });
+    action("importSiyuanModels").addEventListener("click", () => {
+      if (busy || savingSettings || importDialog) return;
+      importDialog = openSiyuanModelImport(linkedModels, items => {
+        linkedModels.push(...items);
+        viewingLinked = items[0].id;
+        renderProviderView();
+        role("providerList").querySelector<HTMLButtonElement>(`[data-linked-model="${viewingLinked}"]`)?.focus();
+        refreshSettingsState();
+      }, () => { importDialog = undefined; if (!dialogClosed) action("importSiyuanModels").focus(); });
+    });
+    action("unlinkSiyuanModel").addEventListener("click", () => {
+      if (!viewingLinked || busy || savingSettings) return;
+      if ([textModel.value, imageProvider.value].includes(viewingLinked)) {
+        linkedModelNotice("该模型正在使用，请先更改对应的审阅模型。"); return;
+      }
+      linkedModels = linkedModels.filter(item => item.id !== viewingLinked);
+      viewingLinked = undefined; renderProviderView();
+      action("importSiyuanModels").focus();
+    });
+
+    field<HTMLInputElement>("restoreProvider").addEventListener("change", () => {
+      const id = field<HTMLInputElement>("restoreProvider").value as BuiltinProviderId;
+      if (!removedBuiltins.includes(id) || busy || savingSettings) return;
+      removedBuiltins = removedBuiltins.filter(item => item !== id);
+      setDropdown("modelProvider", id); role("providerCreator").hidden = true;
+      role("providerList").querySelector<HTMLButtonElement>(`[data-provider-id="${id}"]`)?.focus();
     });
     action("cancelProvider").addEventListener("click", () => { role("providerCreator").hidden = true; });
     action("createProvider").addEventListener("click", () => {
@@ -1588,22 +1724,32 @@ export default class NoospherePlugin extends Plugin {
     });
     action("deleteProvider").addEventListener("click", () => {
       const id = displayedProvider;
-      if (busy || !isCustomProvider(id)) return;
+      if (busy || savingSettings || !providerIds().includes(id)) return;
       if (action("deleteProvider").dataset.confirm !== id) {
         action("deleteProvider").dataset.confirm = id;
         action("deleteProvider").textContent = "确认删除";
         return;
       }
-      // 先切回内置供应商，再清除旧配置，避免切换事件重新写回已删除密钥。
-      setDropdown("modelProvider", "kimi_api");
+      if (!isCustomProvider(id)) removedBuiltins.push(id as BuiltinProviderId);
       customProviders = customProviders.filter(item => item.id !== id);
+      providerOrder = providerOrder.filter(item => item !== id);
       delete modelProfiles[id];
       if (imageProvider.value === id) setDropdown("imageProvider", "");
-      renderProviderView();
+      if (!textModel.value || textModel.value === id) setDropdown("textModel", "none");
+      const next = providerIds()[0] || "custom";
+      if (modelProvider.value === next) modelProvider.value = "";
+      setDropdown("modelProvider", next);
     });
-    modelVisionCapable.addEventListener("change", () => {
+    const updateImageModelChoice = (id: ModelChoice, enabled: boolean): void => {
       renderImageProviderOptions();
-      if (modelVisionCapable.checked && !imageProvider.value) setDropdown("imageProvider", displayedProvider);
+      if (enabled && !imageProvider.value && root.querySelector(`[data-select-option="imageProvider"][data-value="${id}"]:not([disabled])`)) setDropdown("imageProvider", id);
+    };
+    modelVisionCapable.addEventListener("change", () => updateImageModelChoice(displayedProvider, modelVisionCapable.checked));
+    linkedModelVisionCapable.addEventListener("change", () => {
+      const linked = linkedModels.find(item => item.id === viewingLinked);
+      if (!linked) return;
+      linked.modelVisionCapable = linkedModelVisionCapable.checked;
+      updateImageModelChoice(linked.id, linked.modelVisionCapable);
     });
     for (const tab of ["prompt", "template"] as const) action(tab === "prompt" ? "perspectiveTab" : "templateTab").addEventListener("click", () => { perspectiveTab = tab; refreshPerspectiveEditor(); });
     field<HTMLTextAreaElement>("perspectiveEditor").addEventListener("input", () => {
@@ -1653,12 +1799,31 @@ export default class NoospherePlugin extends Plugin {
     modelSearch.addEventListener("input", () => {
       const query = modelSearch.value.trim().toLowerCase();
       modelOptions.querySelectorAll<HTMLButtonElement>("button").forEach(button => { button.hidden = !button.textContent?.toLowerCase().includes(query); });
+      role("modelEmpty").hidden = !!modelOptions.querySelector("button:not([hidden])");
+    });
+    field<HTMLInputElement>("availableModel").addEventListener("change", () => {
+      const input = field<HTMLInputElement>("modelName");
+      input.value = field<HTMLInputElement>("availableModel").value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.focus({ preventScroll: true });
     });
     modelFormat.addEventListener("change", () => {
       const current = field<HTMLInputElement>("modelBaseUrl");
       if (!current.value.trim()) current.value = providerInfo(modelProvider.value as ProviderId, customProviders).modelBaseUrl;
-      modelResults.hidden = true;
-      modelOptions.replaceChildren();
+      resetModelPicker();
+      renderImageProviderOptions();
+    });
+    for (const name of ["modelName", "modelBaseUrl", "modelKey"]) field<HTMLInputElement>(name).addEventListener("input", () => {
+      if (name !== "modelName") resetModelPicker();
+      else {
+        const value = field<HTMLInputElement>(name).value.trim();
+        if (Array.from(modelOptions.querySelectorAll("button")).some(option => option.dataset.value === value)) setDropdown("availableModel", value, false);
+        else {
+          field<HTMLInputElement>("availableModel").value = "";
+          modelOptions.querySelectorAll("button").forEach(option => option.setAttribute("aria-selected", "false"));
+        }
+      }
+      renderImageProviderOptions();
     });
     setupPerspective.addEventListener("change", () => { setDropdown("workPerspective", setupPerspective.value); action("deletePerspective").dataset.confirm = ""; action("deletePerspective").textContent = "删除视角"; refreshPerspectiveEditor(); updateActions(); });
     workPerspective.addEventListener("change", () => {
@@ -1674,27 +1839,32 @@ export default class NoospherePlugin extends Plugin {
     renderProviderView();
     action("listModels").addEventListener("click", () => {
       void (async () => {
+        resetModelPicker();
+        const revision = modelListRevision;
         action("listModels").disabled = true;
         action("listModels").textContent = "正在获取…";
         try {
           const models = await listAvailableModels(readSettings());
-          modelOptions.replaceChildren();
+          if (dialogClosed || revision !== modelListRevision) return;
+          if (!models.length) { showMessage("供应商未返回可用模型", 3000); return; }
           modelSearch.value = "";
           for (const model of models) {
             const button = document.createElement("button");
             button.type = "button";
+            button.setAttribute("role", "option");
+            button.setAttribute("aria-selected", "false");
+            button.dataset.selectOption = "availableModel";
+            button.dataset.value = model;
             button.textContent = model;
-            button.addEventListener("click", () => {
-              field<HTMLInputElement>("modelName").value = model;
-              modelOptions.querySelectorAll("button").forEach(item => item.classList.toggle("is-selected", item === button));
-            });
             modelOptions.append(button);
           }
-          root.querySelector<HTMLElement>('[data-role="modelResultsLabel"]')!.textContent = `找到 ${models.length} 个可用模型 · 点击选择`;
-          modelResults.hidden = false;
+          setDropdown("availableModel", field<HTMLInputElement>("modelName").value.trim(), false);
+          role("modelEmpty").hidden = true;
+          modelPickerToggle.hidden = false;
+          modelPicker.classList.add("has-options");
+          modelPickerToggle.click();
         } catch (error) {
-          modelResults.hidden = true;
-          showMessage(`获取模型失败：${error instanceof Error ? error.message : String(error)}`, 7000, "error");
+          if (!dialogClosed && revision === modelListRevision) showMessage(`获取模型失败：${error instanceof Error ? error.message : String(error)}`, 7000, "error");
         } finally {
           action("listModels").textContent = "获取可用模型";
           updateActions();
@@ -1875,7 +2045,11 @@ export default class NoospherePlugin extends Plugin {
         const settings = await saveSettings();
         throwIfCancelled(signal);
         if (!article || !markdown.value.trim()) throw new Error("请先抓取文章");
-        if (!resumeImages && (!settings.modelKey || !settings.modelName)) { showView("setup"); throw new Error("请先配置模型 API Key 和模型名称"); }
+        let textModelName = "";
+        if (!resumeImages) {
+          try { const model = resolveTextModel(settings); assertModelConfigured(model); textModelName = model.modelName; }
+          catch (error) { showView("setup"); throw error; }
+        }
         throwIfCancelled(signal);
         let textReceived = resumeImages;
         let responseDelayed = false;
@@ -1914,7 +2088,7 @@ export default class NoospherePlugin extends Plugin {
           markdown.value = result.markdown;
           imageDecisions = result.imageDecisions;
           reviewHasUnresolvedLinks = !!result.linkRepair?.unresolved;
-          reviewInfo = { summary: result.summary || "", model: settings.modelName, perspective: settings.reviewPerspective, completedAt: new Date().toISOString() };
+          reviewInfo = { summary: result.summary || "", model: textModelName, perspective: settings.reviewPerspective, completedAt: new Date().toISOString() };
           textReviewed = true;
           const imageReview = settings.imageReview && settings.reviewPerspective !== "raw";
           reviewCheckpoint = { stage: imageReview && result.imageDecisions.some(imageNeedsReview) ? "images" : "complete",
@@ -1985,7 +2159,7 @@ export default class NoospherePlugin extends Plugin {
               }
             }, 48);
           },
-          onStreamFallback: () => { throwIfCancelled(signal); setReviewProgress("正文审阅", null, "当前思源版本等待完整响应"); },
+          onStreamFallback: () => { throwIfCancelled(signal); setReviewProgress("正文审阅", null, "等待模型返回完整响应"); },
         });
         if (this.uninstalled) throw new Error("知流已卸载");
         throwIfCancelled(signal);

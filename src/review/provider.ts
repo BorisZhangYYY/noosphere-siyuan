@@ -5,6 +5,7 @@ import { buildReviewPrompt, parseReviewResult } from "./perspectives";
 import { imageInventory, imageReviewSettings, preserveSourceImages, restoreImages, reviewImages, type ImageDecision, type ImageReviewResult } from "./images";
 import { modelEndpoint } from "./endpoint";
 import { headers } from "./provider-headers";
+import { assertModelConfigured, requestEndpoint, requestModel, resolveTextModel } from "./siyuan-models";
 import { ModelReviewStream } from "./stream";
 import { throwIfServiceError } from "../siyuan/errors";
 import { lockReviewLinks } from "./links";
@@ -87,37 +88,39 @@ export async function reviewArticleDetailed(article: Article, settings: Settings
   if (options.resumeText) return reviewArticleImages(options.resumeText, settings, options);
   if (settings.reviewPerspective === "raw") return { markdown: article.markdown, article, summary: "", metadataAccepted: [], imageDecisions: [], imagesReviewed: 0, imageWarnings: [] };
   if (settings.imageReview && !options.textOnly) imageReviewSettings(settings);
-  if (!settings.modelKey.trim() || !settings.modelName.trim()) throw new Error("请配置模型 API Key 和模型名称");
+  const model = resolveTextModel(settings);
+  assertModelConfigured(model);
   const links = lockReviewLinks(`来源：${article.url}\n标题：${article.title}\n抓取到的作者：${article.author || "缺失"}\n抓取到的发布时间：${article.publishedAt || "缺失"}\n\n${draftMarkdown}`);
   const userContent = links.input;
-  const apiHeaders = headers(settings);
+  const apiHeaders = headers(model);
   let endpoint: string;
   let payload: object;
-  if (settings.modelFormat === "anthropic") {
-    endpoint = modelEndpoint(settings.modelBaseUrl, "/messages", settings.modelFormat);
-    payload = { model: settings.modelName.trim(), max_tokens: reviewOutputTokens(draftMarkdown, settings), system: buildReviewPrompt(settings), messages: [{ role: "user", content: userContent }] };
-  } else if (settings.modelFormat === "openai_responses") {
-    endpoint = modelEndpoint(settings.modelBaseUrl, "/responses", settings.modelFormat);
-    payload = { model: settings.modelName.trim(), instructions: buildReviewPrompt(settings), input: userContent };
-  } else if (settings.modelFormat === "google") {
-    endpoint = modelEndpoint(settings.modelBaseUrl, `/models/${encodeURIComponent(settings.modelName.trim())}:generateContent`, settings.modelFormat);
+  if (model.modelFormat === "anthropic") {
+    endpoint = requestEndpoint(model, "/messages");
+    payload = { model: model.modelName.trim(), max_tokens: reviewOutputTokens(draftMarkdown, model), system: buildReviewPrompt(settings), messages: [{ role: "user", content: userContent }] };
+  } else if (model.modelFormat === "openai_responses") {
+    endpoint = requestEndpoint(model, "/responses");
+    payload = { model: model.modelName.trim(), instructions: buildReviewPrompt(settings), input: userContent };
+  } else if (model.modelFormat === "google") {
+    endpoint = requestEndpoint(model, `/models/${encodeURIComponent(model.modelName.trim())}:generateContent`);
     payload = { systemInstruction: { parts: [{ text: buildReviewPrompt(settings) }] }, contents: [{ role: "user", parts: [{ text: userContent }] }] };
   } else {
-    endpoint = modelEndpoint(settings.modelBaseUrl, "/chat/completions", settings.modelFormat);
-    payload = { model: settings.modelName.trim(), temperature: 0.2, ...reasoningRequestOptions(settings), messages: [{ role: "system", content: buildReviewPrompt(settings) }, { role: "user", content: userContent }] };
+    endpoint = requestEndpoint(model, "/chat/completions");
+    payload = { model: model.modelName.trim(), temperature: 0.2, ...reasoningRequestOptions(model), messages: [{ role: "system", content: buildReviewPrompt(settings) }, { role: "user", content: userContent }] };
   }
   let response: ProxyResponse | undefined;
   let streamedText: string | null = null;
   // 即使调用方未提供界面回调，也使用长文的提醒策略，不能回退为 90 秒强制取消。
   const slowResponse = (): void => options.onSlowResponse?.();
   try {
-    if (options.onTextDelta || options.onModelActivity) {
-      const stream = new ModelReviewStream(settings.modelFormat, (text: string): void => {
+    // 关联模型只走 JSON 代理，旧流式代理会把鉴权编码到查询串。
+    if (!model.inheritedHeaders && (options.onTextDelta || options.onModelActivity)) {
+      const stream = new ModelReviewStream(model.modelFormat, (text: string): void => {
         const preview = links.preview(text);
         if (preview !== undefined) options.onTextDelta?.(preview);
       }, options.onModelActivity);
-      const streamEndpoint = settings.modelFormat === "google" ? `${endpoint.replace(/:generateContent$/, ":streamGenerateContent")}?alt=sse` : endpoint;
-      const streamPayload = settings.modelFormat === "google" ? payload : { ...payload, stream: true };
+      const streamEndpoint = model.modelFormat === "google" ? `${endpoint.replace(/:generateContent$/, ":streamGenerateContent")}?alt=sse` : endpoint;
+      const streamPayload = model.modelFormat === "google" ? payload : { ...payload, stream: true };
       try {
         const body = await proxyStreamRequest(streamEndpoint, apiHeaders, streamPayload, chunk => {
           options.onStreamActivity?.();
@@ -130,12 +133,15 @@ export async function reviewArticleDetailed(article: Article, settings: Settings
       } catch (error) {
         if (!(error instanceof StreamProxyUnavailableError)) throw error;
         options.onStreamFallback?.();
-        response = await proxyRequest(endpoint, "POST", apiHeaders, payload, "text", REVIEW_PROGRESS_TIMEOUT_MS, options.signal, slowResponse);
+        response = await requestModel(model, endpoint, payload, REVIEW_PROGRESS_TIMEOUT_MS, options.signal, slowResponse);
       }
-    } else response = await proxyRequest(endpoint, "POST", apiHeaders, payload, "text", REVIEW_PROGRESS_TIMEOUT_MS, options.signal, slowResponse);
+    } else {
+      if (model.inheritedHeaders) options.onStreamFallback?.();
+      response = await requestModel(model, endpoint, payload, REVIEW_PROGRESS_TIMEOUT_MS, options.signal, slowResponse);
+    }
   }
   catch (error) {
-    if (error instanceof ProxyTimeoutError) throw new Error(`${settings.modelName} 审阅请求超时，连续 ${Math.round(error.timeoutMs / 1000)} 秒未收到生成进展；原稿已保留，可检查服务后重试。`);
+    if (error instanceof ProxyTimeoutError) throw new Error(`${model.modelName} 审阅请求超时，连续 ${Math.round(error.timeoutMs / 1000)} 秒未收到生成进展；原稿已保留，可检查服务后重试。`);
     throw error;
   }
   let responseText: string | undefined = streamedText || undefined;
@@ -147,19 +153,19 @@ export async function reviewArticleDetailed(article: Article, settings: Settings
     if (!result || typeof result !== "object") throw new Error("模型接口没有返回有效的审阅响应；原稿已保留。");
     throwIfServiceError(result);
     // 先检查服务明确给出的停止原因，不能把截断正文当作完整审阅结果。
-    const stopReason = settings.modelFormat === "anthropic" ? result.stop_reason
-      : settings.modelFormat === "google" ? result.candidates?.[0]?.finishReason
-      : settings.modelFormat === "openai_chat" ? result.choices?.[0]?.finish_reason
+    const stopReason = model.modelFormat === "anthropic" ? result.stop_reason
+      : model.modelFormat === "google" ? result.candidates?.[0]?.finishReason
+      : model.modelFormat === "openai_chat" ? result.choices?.[0]?.finish_reason
       : result.incomplete_details?.reason;
     if (["max_tokens", "length", "MAX_TOKENS", "max_output_tokens", "model_context_window_exceeded"].includes(stopReason || "")) {
       throw new Error("模型输出达到长度上限，审阅结果被截断；原稿已保留。请减少单次审阅内容，或选择支持更长输出的模型。");
     }
-    if (settings.modelFormat === "openai_responses" && ["incomplete", "failed", "cancelled"].includes(result.status || "")) {
+    if (model.modelFormat === "openai_responses" && ["incomplete", "failed", "cancelled"].includes(result.status || "")) {
       throw new Error(`模型没有完成审阅（${result.incomplete_details?.reason || result.status}）；原稿已保留。`);
     }
-    if (settings.modelFormat === "anthropic") responseText = result.content?.filter(part => part.type === "text").map(part => part.text || "").join("\n");
-    else if (settings.modelFormat === "openai_responses") responseText = result.output_text || result.output?.flatMap(item => item.content || []).filter(part => part.type === "output_text").map(part => part.text || "").join("\n");
-    else if (settings.modelFormat === "google") responseText = result.candidates?.[0]?.content?.parts?.filter(part => !part.thought).map(part => part.text || "").join("\n");
+    if (model.modelFormat === "anthropic") responseText = result.content?.filter(part => part.type === "text").map(part => part.text || "").join("\n");
+    else if (model.modelFormat === "openai_responses") responseText = result.output_text || result.output?.flatMap(item => item.content || []).filter(part => part.type === "output_text").map(part => part.text || "").join("\n");
+    else if (model.modelFormat === "google") responseText = result.candidates?.[0]?.content?.parts?.filter(part => !part.thought).map(part => part.text || "").join("\n");
     else {
       const content = result.choices?.[0]?.message?.content;
       responseText = chatResponseContent(content);

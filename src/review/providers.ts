@@ -1,5 +1,6 @@
 /** Built-in provider profiles mirror Noosphere's supplier-first model setup. */
 import type { Settings } from "../types";
+import { isLinkedModel, restoreLinkedModels } from "./siyuan-models";
 
 export type BuiltinProviderId = "kimi_api" | "kimi_code" | "deepseek" | "volcengine" | "minimax" | "zhipu" | "openai" | "anthropic" | "google";
 export type ProviderId = BuiltinProviderId | "custom" | `custom_${string}`;
@@ -35,8 +36,8 @@ export const PROVIDER_PRESETS: Record<BuiltinProviderId | "custom", ProviderPres
 export const PROVIDER_ORDER: BuiltinProviderId[] = ["kimi_api", "kimi_code", "deepseek", "volcengine", "minimax", "zhipu", "openai", "anthropic", "google"];
 
 /** 恢复排序时去重并移除已删除供应商，新增项追加到末尾。 */
-export function orderedProviderIds(customProviders: CustomProvider[], savedOrder: readonly ProviderId[] = []): ProviderId[] {
-  const available: ProviderId[] = [...PROVIDER_ORDER, ...customProviders.map(item => item.id)];
+export function orderedProviderIds(customProviders: CustomProvider[], savedOrder: readonly ProviderId[] = [], removed: readonly BuiltinProviderId[] = []): ProviderId[] {
+  const available: ProviderId[] = [...PROVIDER_ORDER.filter(id => !removed.includes(id)), ...customProviders.map(item => item.id)];
   return [...new Set([...savedOrder.filter(id => available.includes(id)), ...available])];
 }
 
@@ -106,25 +107,42 @@ export function inferProvider(baseUrl: string): ProviderId {
   return "custom";
 }
 
-/** Move older flat model settings into one supplier profile without losing its key. */
-export function restoreProviders(saved: Partial<Settings> | null): Pick<Settings, "activeProvider" | "customProviders" | "providerOrder" | "modelProfiles" | "imageProvider" | "imageReview" | keyof ModelProfile> {
+export type StoredProviderSettings = Omit<Partial<Settings>, "linkedModels"> & {
+  linkedModels?: unknown;
+  manualVision?: Partial<Record<ProviderId, { result?: unknown }>>;
+};
+
+/** 恢复供应商配置并保留旧版已经选定的图片模型。 */
+export function restoreProviders(saved: StoredProviderSettings | null): Pick<Settings, "activeProvider" | "customProviders" | "providerOrder" | "modelProfiles" | "imageProvider" | "imageReview" | "linkedModels" | "textModel" | "removedBuiltins" | keyof ModelProfile> {
   const customProviders = (saved?.customProviders || []).filter((item, index, all) => item && isCustomProvider(item.id) && item.label?.trim() && all.findIndex(other => other?.id === item.id) === index)
     .map(item => ({ id: item.id, label: item.label.trim() }));
   const inferred = saved?.modelBaseUrl ? inferProvider(saved.modelBaseUrl) : "kimi_api";
   // 旧版单个“自定义”原位迁移，保留其凭据与图片审阅关联。
-  if (!customProviders.some(item => item.id === "custom") && (saved?.activeProvider === "custom" || saved?.modelProfiles?.custom || inferred === "custom")) {
+  const legacyCustom = (saved?.activeProvider === "custom" || inferred === "custom") && (!saved?.removedBuiltins || !!(saved.modelName || saved.modelKey));
+  if (!customProviders.some(item => item.id === "custom") && (legacyCustom || saved?.modelProfiles?.custom)) {
     customProviders.push({ id: "custom", label: "自定义" });
   }
-  const ids: ProviderId[] = [...PROVIDER_ORDER, ...customProviders.map(item => item.id)];
-  const activeProvider = saved?.activeProvider && ids.includes(saved.activeProvider) ? saved.activeProvider : inferred;
-  const oldProfile: ModelProfile = saved?.modelBaseUrl
+  const removedBuiltins = PROVIDER_ORDER.filter(id => Array.isArray(saved?.removedBuiltins) && saved.removedBuiltins.includes(id));
+  const providerOrder = orderedProviderIds(customProviders, saved?.providerOrder, removedBuiltins);
+  const ids = providerOrder;
+  const legacyId = saved?.activeProvider || inferred;
+  const activeProvider = ids.includes(legacyId) ? legacyId : ids[0] || "custom";
+  const oldProfile: ModelProfile = activeProvider === legacyId && ids.includes(activeProvider) && saved?.modelBaseUrl
     ? { modelFormat: saved.modelFormat || "openai_chat", modelBaseUrl: saved.modelBaseUrl, modelKey: saved.modelKey || "", modelName: saved.modelName || "", modelVisionCapable: !!saved.modelVisionCapable }
     : presetProfile(activeProvider);
   const modelProfiles: Settings["modelProfiles"] = {};
   for (const id of ids) if (saved?.modelProfiles?.[id]) modelProfiles[id] = { ...saved.modelProfiles[id]! };
-  modelProfiles[activeProvider] ||= oldProfile;
-  const active = modelProfiles[activeProvider]!;
+  if (ids.includes(activeProvider)) modelProfiles[activeProvider] ||= oldProfile;
+  const selected = saved?.imageProvider;
+  // 仅迁移用户已经选择的模型，不让旧测试记录自行启用识图。
+  if (selected && !isLinkedModel(selected) && ids.includes(selected) && saved?.manualVision?.[selected]?.result === "passed") {
+    const profile = modelProfiles[selected];
+    if (profile) profile.modelVisionCapable = true;
+  }
+  const active = modelProfiles[activeProvider] || oldProfile;
+  const linkedModels = restoreLinkedModels(saved?.linkedModels, selected);
+  const textModel = saved?.textModel === "none" || (saved?.textModel && (isLinkedModel(saved.textModel) ? linkedModels.some(ref => ref.id === saved.textModel) : ids.includes(saved.textModel))) ? saved.textModel : "";
   const candidate = saved?.imageProvider || (saved?.imageReview && active.modelVisionCapable ? activeProvider : "");
-  const imageProvider = candidate && ids.includes(candidate) && modelProfiles[candidate]?.modelVisionCapable ? candidate : "";
-  return { activeProvider, customProviders, providerOrder: orderedProviderIds(customProviders, saved?.providerOrder), modelProfiles, imageProvider, imageReview: !!imageProvider, ...active };
+  const imageProvider = candidate && (isLinkedModel(candidate) ? linkedModels.some(ref => ref.id === candidate && ref.modelVisionCapable) : ids.includes(candidate) && modelProfiles[candidate]?.modelVisionCapable) ? candidate : "";
+  return { activeProvider, customProviders, providerOrder, removedBuiltins, modelProfiles, imageProvider, imageReview: !!imageProvider, linkedModels, textModel, ...active };
 }
