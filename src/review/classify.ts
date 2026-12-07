@@ -46,7 +46,6 @@ export async function classifyArticle(
   options: ClassifyOptions = {},
 ): Promise<ClassificationResult> {
   if (!categories.length) return { categoryId: null, confidence: 0, reason: "没有已配置的分类" };
-  if (!settings.modelKey.trim() || !settings.modelName.trim()) throw new Error("请配置模型 API Key 和模型名称");
   // 分类只需要主题信息；截断长文既省 token 也避免分类被正文细节带偏。
   const excerpt = markdown.slice(0, 4000);
   const userMessage = `已有分类：\n${JSON.stringify(classificationCandidates(categories), null, 1)}\n\n文章标题：${title}\n\n文章正文节选：\n${excerpt}`;

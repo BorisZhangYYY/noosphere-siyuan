@@ -13,7 +13,11 @@ export interface Settings {
   customProviders: import("./review/providers").CustomProvider[];
   providerOrder: import("./review/providers").ProviderId[];
   modelProfiles: Partial<Record<import("./review/providers").ProviderId, import("./review/providers").ModelProfile>>;
-  imageProvider: import("./review/providers").ProviderId | "";
+  /** 空值沿用旧版供应商选择；显式值与当前浏览的配置分离。 */
+  textModel: import("./review/siyuan-models").ModelChoice | "" | "none";
+  removedBuiltins: import("./review/providers").BuiltinProviderId[];
+  linkedModels: import("./review/siyuan-models").LinkedModel[];
+  imageProvider: import("./review/siyuan-models").ModelChoice | "";
   imageReview: boolean;
   modelVisionCapable: boolean;
   customPerspectives: ReviewPerspective[];
@@ -69,6 +73,9 @@ export const DEFAULT_SETTINGS: Settings = {
   modelProfiles: {},
   customProviders: [],
   providerOrder: [],
+  textModel: "",
+  removedBuiltins: [],
+  linkedModels: [],
   imageProvider: "",
   imageReview: false,
   modelVisionCapable: false,

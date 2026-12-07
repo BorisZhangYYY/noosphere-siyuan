@@ -10,6 +10,7 @@ const perspectiveOptions = [
   ["novice", "小白视角"],
 ] as const;
 import { OUTPUT_LANGUAGE_OPTIONS } from "./review/language";
+const chevron = '<svg class="noosphere__chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 7.5 5 5 5-5"/></svg>';
 
 /** 与网页端一致的来源、审阅和素材分区，图标跟随思源主题。 */
 function railIcon(kind: "source" | "review" | "assets" | "save"): string {
@@ -50,22 +51,25 @@ export function captureContent(): string {
         <p class="noosphere__field-help">还没有密钥？前往 <a href="https://www.firecrawl.dev/app/api-keys" target="_blank" rel="noopener noreferrer">Firecrawl API Keys</a> 注册、创建并复制密钥。</p>
       </section>
       <section class="noosphere__panel"><div class="noosphere__panel-title"><h3>AI 审阅</h3><span>可选</span></div>
-        <div class="noosphere__provider-heading"><h4>模型供应商</h4><button data-action="addProvider" class="b3-button b3-button--outline" type="button">新增供应商</button></div>
-        <div class="noosphere__provider-create" data-role="providerCreator" hidden><label>供应商名称<input data-field="newProviderName" class="b3-text-field" maxlength="40" placeholder="例如 My Gateway"></label><button data-action="createProvider" class="b3-button" type="button">创建供应商</button><button data-action="cancelProvider" class="b3-button b3-button--outline" type="button">取消</button><p data-role="providerError" role="alert" hidden></p></div>
+        <div class="noosphere__provider-heading"><h4>模型供应商</h4><div class="noosphere__provider-actions"><button data-action="addProvider" class="b3-button b3-button--outline" type="button">新增供应商</button><button data-action="importSiyuanModels" class="b3-button b3-button--outline" aria-haspopup="dialog" type="button">从思源导入</button></div></div>
+        <div class="noosphere__provider-create" data-role="providerCreator" hidden><label>供应商名称<input data-field="newProviderName" class="b3-text-field" maxlength="40" placeholder="例如 My Gateway"></label><button data-action="createProvider" class="b3-button" type="button">创建供应商</button><button data-action="cancelProvider" class="b3-button b3-button--outline" type="button">取消</button><div data-role="restoreProviderField" hidden>${dropdown("restoreProvider", "恢复内置模板", [["", "选择模板"]])}</div><p data-role="providerError" role="alert" hidden></p></div>
         <input type="hidden" data-field="modelProvider">
         <div class="noosphere__provider-workspace"><div class="noosphere__provider-list-panel"><nav class="noosphere__provider-list" data-role="providerList" aria-label="模型供应商"></nav></div><div class="noosphere__provider-detail">
-        <div class="noosphere__provider-identity"><p data-role="providerDescription"></p><button data-action="deleteProvider" class="b3-button b3-button--outline" type="button" hidden>删除供应商</button></div>
+        <div data-role="manualModelDetail"><div class="noosphere__provider-identity"><p data-role="providerDescription"></p><button data-action="deleteProvider" class="b3-button b3-button--outline" type="button" hidden>删除供应商</button></div>
         <label data-role="providerName" hidden>供应商名称<input data-field="providerName" class="b3-text-field" maxlength="40"></label>
         <div class="noosphere__provider-fields">
           <label>API Key${secret("modelKey")}</label>
-          <div class="noosphere__model-row"><label>模型<input data-field="modelName" class="b3-text-field" placeholder="输入模型 ID，或获取可用模型"></label><button data-action="listModels" class="b3-button b3-button--outline" type="button">获取模型</button></div>
+          <div class="noosphere__model-field"><label for="noosphere-model-name">模型</label><div class="noosphere__model-row"><div class="noosphere__dropdown noosphere__model-picker" data-dropdown="availableModel"><input data-field="modelName" id="noosphere-model-name" class="b3-text-field" placeholder="输入模型 ID，或获取可用模型"><input type="hidden" data-field="availableModel"><button class="noosphere__model-picker-toggle" data-select-trigger="availableModel" type="button" aria-label="选择可用模型" aria-haspopup="listbox" aria-expanded="false" hidden>${chevron}</button><span data-select-label="availableModel" hidden></span><div class="noosphere__dropdown-menu noosphere__model-results" data-role="modelResults" hidden><input data-role="modelSearch" class="b3-text-field" type="search" aria-label="筛选模型" placeholder="筛选模型名称"><div data-role="modelOptions" class="noosphere__model-options" role="listbox" aria-label="可用模型"></div><div data-role="modelEmpty" hidden>没有匹配的模型</div></div></div><button data-action="listModels" class="b3-button b3-button--outline" type="button">获取可用模型</button></div></div>
           ${dropdown("modelFormat", "接口协议", formatOptions)}
           <label>API 地址<input data-field="modelBaseUrl" class="b3-text-field" type="url" placeholder="https://api.example.com/v1"></label>
-          <div class="noosphere__model-results" data-role="modelResults" hidden><span data-role="modelResultsLabel"></span><input data-role="modelSearch" class="b3-text-field" type="search" aria-label="筛选模型" placeholder="筛选模型名称"><div data-role="modelOptions" class="noosphere__model-options"></div></div>
+
           <label class="noosphere__vision-option"><input data-field="modelVisionCapable" type="checkbox"> 这个模型支持识图</label>
-        </div>
         </div></div>
-        <div class="noosphere__image-provider">${dropdown("imageProvider", "图片审阅模型", [["", "关闭图片审阅"]])}<p>可从已标记“支持识图”的供应商中选择；与文字审阅模型可以不同。识别失败的图片会保留。</p></div>
+        <div data-role="linkedModelDetail" hidden><div class="noosphere__provider-identity"><p><strong data-role="linkedModelName"></strong><span class="noosphere__model-source">来自思源</span></p><button data-action="unlinkSiyuanModel" class="b3-button b3-button--text" type="button">解除关联</button></div><p class="noosphere__field-help" data-role="linkedModelInfo"></p><label class="noosphere__vision-option"><input data-field="linkedModelVisionCapable" type="checkbox"> 这个模型支持识图</label><p class="noosphere__field-help" data-role="linkedModelNotice" role="status" hidden></p></div>
+        <p data-role="emptyModelDetail" class="noosphere__field-help" hidden>暂无供应商，可新增供应商或从思源导入。</p>
+
+        </div></div>
+        <div class="noosphere__image-provider"><div class="noosphere__review-models">${dropdown("textModel", "文字审阅模型", [["", "跟随当前知流供应商"], ["none", "未选择文字模型"]])}${dropdown("imageProvider", "图片审阅模型", [["", "关闭图片审阅"]])}</div></div>
         <section class="noosphere__perspective-editor"><div class="noosphere__perspective-heading"><div><h4>审阅视角与文章格式</h4><p>新增视角后，像给编辑提要求一样描述文章结构。</p></div><div class="noosphere__perspective-buttons"><button data-action="addPerspective" class="b3-button b3-button--outline" type="button">新增视角</button><button data-action="deletePerspective" class="b3-button b3-button--outline" type="button" hidden>删除视角</button></div></div>
           ${dropdown("reviewPerspective", "", perspectiveOptions)}
           <p class="noosphere__perspective-notice" data-role="builtinPerspectiveHint">“基于原文”和“小白视角”为内置视角，只读且不可删除。如需调整，请新增自定义视角。</p>

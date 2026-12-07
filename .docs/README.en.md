@@ -17,12 +17,14 @@ Capture web articles in SiYuan, optionally review them with AI, edit them with t
 ![ZhiLiu workbench: capture at the top, edit on the left, and review, manage images and save on the right](https://raw.githubusercontent.com/BorisZhangYYY/noosphere-siyuan/main/.docs/images/workbench.png)
 
 1. Install and enable the plugin, then click the globe icon in SiYuan's top toolbar.
-2. Open **Settings** at the top right and enter your **Firecrawl API key**. Configure a text model and an optional vision model for AI features.
+2. Open **Settings** and enter your **Firecrawl API key**. To use AI, configure a provider or select **从思源导入 (Import from SiYuan)**, then choose text and optional image review models.
 3. Paste a URL and click **Capture Article**. To change the text, click **Edit**, then **Confirm** when finished.
 4. Optionally choose a review perspective, output language and article format, then click **AI Review** to review the text. Image review starts only when you click its separate stage button. You can also save the original directly.
 5. Under **Save Destination**, choose **Manual**, enter the **document ID** copied from SiYuan's document menu, and click **Save Article**. For automatic filing, follow the steps below.
 
 The workbench opens with an empty capture page. Open previous articles from **History** to continue editing or saving. Capture shows its current stage and elapsed time below the URL; reopening an active capture or review resumes its existing progress.
+
+Imported models are linked, not copied, and importing does not change existing selections. Compatible OpenAI Chat Completions, Responses, and Anthropic Messages setups can be linked; SiYuan's ChatGPT sign-in and configurations requiring secret substitution are not imported. Check **这个模型支持识图 (This model supports images)** on a linked or manually configured model to make it available for image review. Checking and saving do not call the model; any error is reported during image review.
 
 ## Automatic classification
 

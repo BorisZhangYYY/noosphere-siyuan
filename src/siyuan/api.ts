@@ -178,6 +178,7 @@ export async function proxyRequest(
   timeoutMs = 60000,
   signal?: AbortSignal,
   onSlowResponse?: () => void,
+  redirect?: false,
 ): Promise<ProxyResponse> {
   let data: ProxyResponse;
   try {
@@ -189,6 +190,7 @@ export async function proxyRequest(
       headers: [headers],
       ...(payload === undefined ? {} : { payload, payloadEncoding: "json" }),
       responseEncoding,
+      ...(redirect === false ? { redirect } : {}),
     }, timeoutMs + 5000, signal, onSlowResponse);
   } catch (error) {
     if (error instanceof ServiceResponseError) throw error;
